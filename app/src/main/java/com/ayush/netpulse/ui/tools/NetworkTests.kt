@@ -66,6 +66,8 @@ internal object NetworkTests {
             useCaches = false
             instanceFollowRedirects = false
             setRequestProperty("Accept-Encoding", "identity")
+            setRequestProperty("Accept", "*/*")
+            setRequestProperty("User-Agent", "NetPulse (Android; https://github.com/ayushgohil/Internet-Speed-Tracker-App)")
         }
         val buffer = ByteArray(64 * 1024)
         // Noncompressible payload prevents an intermediary from artificially inflating results.
@@ -76,6 +78,7 @@ internal object NetworkTests {
             var bytes = 0L
             var confirmed = 0L
             var reserved = 0L
+            var requestNumber = 0
             var failures = 0
             var lastFailure: IOException? = null
             var tick = start
@@ -102,6 +105,8 @@ internal object NetworkTests {
                 val chunk = minOf((cap - reserved).toInt(), requestBytes(upload, smooth, budget.stageMillis - elapsed()), if (failures > 0) 500_000 else Int.MAX_VALUE)
                 // Reserve the full attempted request, including failed/partially sent payload.
                 reserved += chunk
+                requestNumber++
+                android.util.Log.i("NetPulseNetwork", "$stage request #$requestNumber: $chunk bytes")
                 val conn = connection(if (upload) "/__up" else "/__down?bytes=$chunk")
                 val before = bytes
                 try {
@@ -121,11 +126,11 @@ internal object NetworkTests {
                             }
                         }
                         val status = conn.responseCode
-                        if (status !in 200..299) throw HttpFailure(stage, status)
+                        if (status !in 200..299) throw httpFailure(conn, stage, status, requestNumber, chunk)
                         confirmed += bytes - before
                     } else {
                         val status = conn.responseCode
-                        if (status != 200) throw HttpFailure(stage, status)
+                        if (status != 200) throw httpFailure(conn, stage, status, requestNumber, chunk)
                         conn.inputStream.use { input ->
                             while (bytes - before < chunk) {
                                 ensureActive()
@@ -169,7 +174,29 @@ internal object NetworkTests {
         Speed(down.mbps, up.mbps, down.bytes + up.bytes)
     }
 
-    internal class HttpFailure(stage: String, val status: Int) : IOException("$stage endpoint returned HTTP $status")
+    internal class HttpFailure(
+        stage: String, val status: Int, requestNumber: Int = 0, chunk: Int = 0, ray: String? = null
+    ) : IOException("$stage endpoint returned HTTP $status" +
+        (if (requestNumber > 0) " on request #$requestNumber ($chunk bytes)" else "") +
+        (if (!ray.isNullOrBlank()) "; Ray ID: $ray" else ""))
+
+    private fun httpFailure(conn: HttpsURLConnection, stage: String, status: Int, requestNumber: Int, chunk: Int): HttpFailure {
+        val ray = conn.getHeaderField("cf-ray")
+        val server = conn.getHeaderField("server")
+        val mitigation = conn.getHeaderField("cf-mitigated")
+        val retryAfter = conn.getHeaderField("retry-after")
+        val body = try {
+            conn.errorStream?.use { stream ->
+                val buffer = ByteArray(2048)
+                val count = stream.read(buffer)
+                if (count > 0) String(buffer, 0, count, Charsets.UTF_8)
+                    .replace(Regex("[\\r\\n\\t]+"), " ") else ""
+            }.orEmpty()
+        } catch (_: IOException) { "[error body unavailable]" }
+        android.util.Log.w("NetPulseNetwork",
+            "$stage request #$requestNumber ($chunk bytes): HTTP $status; cf-ray=$ray; server=$server; cf-mitigated=$mitigation; retry-after=$retryAfter; body=$body")
+        return HttpFailure(stage, status, requestNumber, chunk, ray)
+    }
 
     internal fun isRetryable(error: IOException): Boolean = when (error) {
         is SSLException -> false
@@ -189,7 +216,7 @@ internal object NetworkTests {
 
     // Choose roughly one second of payload per request, bounded to limit upload overshoot.
     internal fun requestBytes(upload: Boolean, mbps: Double, remainingMillis: Long): Int {
-        val maximum = if (upload) 4_000_000 else 25_000_000
+        val maximum = if (upload) 2_000_000 else 10_000_000
         if (!mbps.isFinite() || mbps <= 0) return if (upload) 1_000_000 else 5_000_000
         val seconds = (remainingMillis / 1000.0).coerceIn(.1, 1.0)
         return (mbps * 125_000 * seconds).coerceIn(64_000.0, maximum.toDouble()).toInt()

@@ -27,8 +27,8 @@ class SpeedExperienceTest {
     }
     @Test fun adaptiveRequestsRespectBounds() {
         assertEquals(5_000_000, NetworkTests.requestBytes(false, 0.0, 8000))
-        assertEquals(25_000_000, NetworkTests.requestBytes(false, 1000.0, 8000))
-        assertEquals(4_000_000, NetworkTests.requestBytes(true, 1000.0, 8000))
+        assertEquals(10_000_000, NetworkTests.requestBytes(false, 1000.0, 8000))
+        assertEquals(2_000_000, NetworkTests.requestBytes(true, 1000.0, 8000))
         assertTrue(NetworkTests.requestBytes(false, 50.0, 100) < NetworkTests.requestBytes(false, 50.0, 1000))
     }
 
@@ -63,5 +63,11 @@ class SpeedExperienceTest {
         val guard = NetworkTests.NetworkGuard(1)
         guard.check(2, 100)
         guard.check(2, 1600)
+    }
+
+    @Test fun httpFailureIncludesRequestDetails() {
+        val failure = NetworkTests.HttpFailure("Download", 403, 1, 5_000_000, "test-ray")
+        assertEquals("Download endpoint returned HTTP 403 on request #1 (5000000 bytes); Ray ID: test-ray", failure.message)
+        assertFalse(NetworkTests.isRetryable(failure))
     }
 }
