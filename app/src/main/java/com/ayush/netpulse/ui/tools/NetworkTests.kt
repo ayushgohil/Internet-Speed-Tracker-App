@@ -39,8 +39,9 @@ internal object NetworkTests {
             ensureActive()
             try {
                 Socket().use { socket ->
+                    val ip = InetAddress.getByName(HOST)
                     val start = SystemClock.elapsedRealtimeNanos()
-                    socket.connect(InetSocketAddress(InetAddress.getByName(HOST), 443), 2500)
+                    socket.connect(InetSocketAddress(ip, 443), 2500)
                     samples.add((SystemClock.elapsedRealtimeNanos() - start) / 1_000_000.0)
                 }
             } catch (e: IOException) { android.util.Log.w("NetPulseNetwork", "Latency attempt failed", e) }
@@ -95,10 +96,10 @@ internal object NetworkTests {
                 }
             }
             onProgress(Progress(stage))
-            while (reserved < cap && (confirmed == 0L || elapsed() < budget.stageMillis)) {
+            while (reserved < cap && elapsed() < budget.stageMillis + 15_000 && (lastFailure != null || confirmed == 0L || elapsed() < budget.stageMillis)) {
                 ensureActive()
                 // Bounded requests limit the amount committed to any individual HTTP transfer.
-                val chunk = minOf((cap - reserved).toInt(), requestBytes(upload, smooth, budget.stageMillis - elapsed()), if (failures > 0) 1_000_000 else Int.MAX_VALUE)
+                val chunk = minOf((cap - reserved).toInt(), requestBytes(upload, smooth, budget.stageMillis - elapsed()), if (failures > 0) 500_000 else Int.MAX_VALUE)
                 // Reserve the full attempted request, including failed/partially sent payload.
                 reserved += chunk
                 val conn = connection(if (upload) "/__up" else "/__down?bytes=$chunk")
@@ -157,7 +158,8 @@ internal object NetworkTests {
                 publish(true)
             }
             ensureActive()
-            if (confirmed == 0L) throw lastFailure ?: IOException("$stage: no successful transfer")
+            if (lastFailure != null) throw lastFailure
+            if (confirmed == 0L) throw IOException("$stage: no successful transfer")
             val result = throughputMbps(confirmed, SystemClock.elapsedRealtimeNanos() - start)
             onProgress(Progress(stage, result, 1f, bytes))
             return Transfer(result, bytes)
