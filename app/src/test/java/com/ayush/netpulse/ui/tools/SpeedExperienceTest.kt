@@ -37,4 +37,31 @@ class SpeedExperienceTest {
         assertEquals(1f, NetworkTests.stageProgress(100, 100, 1, 8000), 0f)
         assertEquals(1f, NetworkTests.stageProgress(1, 100, 8000, 8000), 0f)
     }
+
+    @Test fun transientFailuresAreRetryable() {
+        assertTrue(NetworkTests.isRetryable(java.net.SocketTimeoutException()))
+        assertTrue(NetworkTests.isRetryable(java.net.UnknownHostException()))
+        for (status in listOf(408, 429, 500, 503)) {
+            assertTrue(NetworkTests.isRetryable(NetworkTests.HttpFailure("Download", status)))
+        }
+        for (status in listOf(301, 400, 403, 404)) {
+            assertFalse(NetworkTests.isRetryable(NetworkTests.HttpFailure("Download", status)))
+        }
+        assertFalse(NetworkTests.isRetryable(javax.net.ssl.SSLHandshakeException("certificate")))
+    }
+
+    @Test fun briefNetworkFlapsDoNotAbort() {
+        val guard = NetworkTests.NetworkGuard(1)
+        guard.check(null, 100)
+        guard.check(1, 1000)
+        guard.check(2, 2000)
+        guard.check(1, 3000)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun sustainedTransportChangeAborts() {
+        val guard = NetworkTests.NetworkGuard(1)
+        guard.check(2, 100)
+        guard.check(2, 1600)
+    }
 }
