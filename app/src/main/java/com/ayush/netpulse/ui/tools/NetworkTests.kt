@@ -1,6 +1,10 @@
 package com.ayush.netpulse.ui.tools
 
 import android.os.SystemClock
+import java.io.IOException
+import java.net.SocketTimeoutException
+import javax.net.ssl.SSLException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -30,17 +34,16 @@ internal object NetworkTests {
 
     /** TCP connect latency, not ICMP ping. DNS resolution is measured separately. */
     suspend fun latency(): Latency = withContext(Dispatchers.IO) {
-        val ip = InetAddress.getByName(HOST)
         val samples = mutableListOf<Double>()
         repeat(5) {
             ensureActive()
             try {
                 Socket().use { socket ->
                     val start = SystemClock.elapsedRealtimeNanos()
-                    socket.connect(InetSocketAddress(ip, 443), 2500)
+                    socket.connect(InetSocketAddress(InetAddress.getByName(HOST), 443), 2500)
                     samples.add((SystemClock.elapsedRealtimeNanos() - start) / 1_000_000.0)
                 }
-            } catch (_: java.io.IOException) { }
+            } catch (e: IOException) { android.util.Log.w("NetPulseNetwork", "Latency attempt failed", e) }
         }
         Latency(samples, 5)
     }
@@ -71,6 +74,9 @@ internal object NetworkTests {
             val start = SystemClock.elapsedRealtimeNanos()
             var bytes = 0L
             var confirmed = 0L
+            var reserved = 0L
+            var failures = 0
+            var lastFailure: IOException? = null
             var tick = start
             var tickBytes = 0L
             var smooth = 0.0
@@ -89,10 +95,12 @@ internal object NetworkTests {
                 }
             }
             onProgress(Progress(stage))
-            while (bytes < cap && (bytes == 0L || elapsed() < budget.stageMillis)) {
+            while (reserved < cap && (confirmed == 0L || elapsed() < budget.stageMillis)) {
                 ensureActive()
                 // Bounded requests limit the amount committed to any individual HTTP transfer.
-                val chunk = minOf((cap - bytes).toInt(), requestBytes(upload, smooth, budget.stageMillis - elapsed()))
+                val chunk = minOf((cap - reserved).toInt(), requestBytes(upload, smooth, budget.stageMillis - elapsed()), if (failures > 0) 1_000_000 else Int.MAX_VALUE)
+                // Reserve the full attempted request, including failed/partially sent payload.
+                reserved += chunk
                 val conn = connection(if (upload) "/__up" else "/__down?bytes=$chunk")
                 val before = bytes
                 try {
@@ -104,21 +112,23 @@ internal object NetworkTests {
                         conn.outputStream.use { out ->
                             while (bytes - before < chunk) {
                                 ensureActive()
-                                check(elapsed() < budget.stageMillis + 15_000) { "Upload timed out" }
+                                if (elapsed() >= budget.stageMillis + 15_000) throw SocketTimeoutException("Upload timed out")
                                 val count = minOf(buffer.size.toLong(), chunk - (bytes - before)).toInt()
                                 out.write(buffer, 0, count)
                                 bytes += count
                                 publish()
                             }
                         }
-                        check(conn.responseCode in 200..299) { "Upload endpoint unavailable" }
-                        confirmed = bytes
+                        val status = conn.responseCode
+                        if (status !in 200..299) throw HttpFailure(stage, status)
+                        confirmed += bytes - before
                     } else {
-                        check(conn.responseCode == 200) { "Download endpoint unavailable" }
+                        val status = conn.responseCode
+                        if (status != 200) throw HttpFailure(stage, status)
                         conn.inputStream.use { input ->
                             while (bytes - before < chunk) {
                                 ensureActive()
-                                check(elapsed() < budget.stageMillis + 15_000) { "Download timed out" }
+                                if (elapsed() >= budget.stageMillis + 15_000) throw SocketTimeoutException("Download timed out")
                                 val count = input.read(buffer, 0, minOf(buffer.size.toLong(), chunk - (bytes - before)).toInt())
                                 if (count < 0) break
                                 bytes += count
@@ -126,21 +136,53 @@ internal object NetworkTests {
                                 if (elapsed() >= budget.stageMillis && bytes > 0) break
                             }
                         }
-                        check(bytes > before) { "Empty download" }
-                        confirmed = bytes
+                        if (bytes == before) throw IOException("Empty download")
+                        confirmed += bytes - before
                     }
+                    failures = 0
+                    lastFailure = null
+                } catch (e: IOException) {
+                    ensureActive()
+                    lastFailure = e
+                    android.util.Log.w("NetPulseNetwork", "$stage request failed", e)
+                    if (!isRetryable(e) || ++failures > 2) throw e
                 } finally { conn.disconnect() }
+                if (lastFailure != null && failures > 0) {
+                    // Do not spend more than the consented budget or retry indefinitely.
+                    if (reserved >= cap || elapsed() >= budget.stageMillis + 15_000) break
+                    delay(250L * failures)
+                    continue
+                }
+                failures = 0
                 publish(true)
             }
             ensureActive()
-            check(confirmed > 0) { "No successful transfer" }
+            if (confirmed == 0L) throw lastFailure ?: IOException("$stage: no successful transfer")
             val result = throughputMbps(confirmed, SystemClock.elapsedRealtimeNanos() - start)
-            onProgress(Progress(stage, result, 1f, confirmed))
-            return Transfer(result, confirmed)
+            onProgress(Progress(stage, result, 1f, bytes))
+            return Transfer(result, bytes)
         }
         val down = transfer(false, budget.downloadBytes)
         val up = transfer(true, budget.uploadBytes)
         Speed(down.mbps, up.mbps, down.bytes + up.bytes)
+    }
+
+    internal class HttpFailure(stage: String, val status: Int) : IOException("$stage endpoint returned HTTP $status")
+
+    internal fun isRetryable(error: IOException): Boolean = when (error) {
+        is SSLException -> false
+        is HttpFailure -> error.status == 408 || error.status == 429 || error.status in 500..599
+        else -> true
+    }
+
+    internal class NetworkGuard(private var original: Int?, private val graceMillis: Long = 1500) {
+        private var changedAt: Long? = null
+        fun check(current: Int?, now: Long) {
+            if (original == null && current != null) original = current
+            if (current != null && current == original) { changedAt = null; return }
+            val since = changedAt ?: now.also { changedAt = it }
+            check(now - since < graceMillis) { "Connection changed or disconnected" }
+        }
     }
 
     // Choose roughly one second of payload per request, bounded to limit upload overshoot.
