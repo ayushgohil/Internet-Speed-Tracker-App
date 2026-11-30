@@ -83,7 +83,10 @@ fun NetworkToolsTab(uiState: DashboardUiState, isVisible: Boolean, onOpenSetting
         job = scope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = "$name failed. Check your connection or try again." }
+            catch (e: Exception) {
+                android.util.Log.e("NetPulseNetwork", "$name failed during $phase", e)
+                error = "$name failed: ${e.javaClass.simpleName}: ${e.message ?: "No details available"}"
+            }
             finally { if (name == "Speed test" && phase != "Completed") phase = if (error != null) "Failed" else "Stopped"; active = null }
         }
     }
@@ -237,9 +240,18 @@ fun NetworkToolsTab(uiState: DashboardUiState, isVisible: Boolean, onOpenSetting
             runTest("Speed test") {
                 val network = uiState.networkType.displayName
                 val connectivity = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-                val originalNetwork = connectivity.activeNetwork ?: error("No connection")
+                fun transport(): Int? {
+                    val current = connectivity.activeNetwork ?: return null
+                    val caps = connectivity.getNetworkCapabilities(current) ?: return null
+                    return listOf(android.net.NetworkCapabilities.TRANSPORT_VPN,
+                        android.net.NetworkCapabilities.TRANSPORT_WIFI,
+                        android.net.NetworkCapabilities.TRANSPORT_CELLULAR,
+                        android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+                        .firstOrNull { caps.hasTransport(it) }
+                }
+                val guard = NetworkTests.NetworkGuard(transport())
                 fun checkNetwork() {
-                    check(connectivity.activeNetwork == originalNetwork) { "Connection changed" }
+                    guard.check(transport(), android.os.SystemClock.elapsedRealtime())
                 }
                 val ping = NetworkTests.latency()
                 checkNetwork()
@@ -267,7 +279,6 @@ fun NetworkToolsTab(uiState: DashboardUiState, isVisible: Boolean, onOpenSetting
                 // Keep the final measured upload value visible while the needle settles.
                 // No traffic is generated during this presentation-only transition.
                 kotlinx.coroutines.delay(900)
-                checkNetwork()
                 phase = "Completed"
                 testHistory = SpeedTestHistory.add(context, SpeedTestHistory.Entry(System.currentTimeMillis(), result.downloadMbps, result.uploadMbps, network))
             }
